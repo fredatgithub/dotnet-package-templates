@@ -1,21 +1,27 @@
 using System;
 using System.Linq;
-using Nuke.Common;
-using Nuke.Common.CI.GitHubActions;
-using Nuke.Common.IO;
-using Nuke.Common.ProjectModel;
-using Nuke.Common.Tooling;
-using Nuke.Common.Tools.DotNet;
-using Nuke.Common.Tools.GitVersion;
-using Nuke.Common.Tools.PowerShell;
-using Nuke.Common.Utilities;
-using Nuke.Common.Utilities.Collections;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using Fallout.Common;
+using Fallout.Common.CI.GitHubActions;
+using Fallout.Common.IO;
+using Fallout.Solutions;
+using Fallout.Common.Tooling;
+using Fallout.Common.Tools.DotNet;
+using Fallout.Common.Tools.GitVersion;
+using Fallout.Common.Tools.PowerShell;
+using Fallout.Common.Utilities;
+using Fallout.Common.Utilities.Collections;
 using Scriban;
-using static Nuke.Common.Tools.DotNet.DotNetTasks;
+using static Fallout.Common.Tools.DotNet.DotNetTasks;
 using static Serilog.Log;
 
-class Build : NukeBuild
+class Build : FalloutBuild
 {
+    static readonly string[] TemplateVariantNames =
+        ["Normal", "SourceOnly", "NormalOss", "SourceOnlyOss", "NormalAzdo", "SourceOnlyAzdo"];
+
     /// Support plugins are available for:
     ///   - JetBrains ReSharper        https://nuke.build/resharper
     ///   - JetBrains Rider            https://nuke.build/rider
@@ -34,10 +40,13 @@ class Build : NukeBuild
     [Secret]
     readonly string GitHubApiKey;
 
+    [Parameter("The tag of dennisdoomen/CSharpGuidelines to download skills from")]
+    readonly string CSharpGuidelinesVersion = "6.0.0";
+
     [Solution(GenerateProjects = true)]
     readonly Solution Solution;
 
-    [GitVersion(Framework = "net6.0", NoFetch = true)]
+    [GitVersion(Framework = "net10.0", NoFetch = true)]
     readonly GitVersion GitVersion;
 
     GitHubActions GitHubActions => GitHubActions.Instance;
@@ -48,21 +57,24 @@ class Build : NukeBuild
 
     AbsolutePath ArtifactsDirectory => RootDirectory / "Artifacts";
 
+    [PathVariable]
+    readonly Tool Pwsh;
+
     string SemVer;
 
     Target CalculateNugetVersion => _ => _
         .Executes(() =>
         {
-            SemVer = GitVersion?.SemVer ?? "1.0.0-dev";
+            SemVer = GitVersion.SemVer;
             if (IsPullRequest)
             {
                 Information(
                     "Branch spec {branchspec} is a pull request. Adding build number {buildnumber}",
                     BranchSpec, BuildNumber);
 
-                SemVer = string.Join('.', SemVer.Split('.').Take(3).Union(new[]
+                SemVer = string.Join('.', GitVersion.SemVer.Split('.').Take(3).Union(new[]
                 {
-                    BuildNumber ?? "0"
+                    BuildNumber
                 }));
             }
 
@@ -120,28 +132,71 @@ class Build : NukeBuild
             }
         });
 
-    Target PrepareTemplateReadmes => _ => _
+    Target DownloadSkills => _ => _
         .DependsOn(PrepareTemplates)
-        .Executes(() =>
+        .Executes(async () =>
         {
+            using var client = new HttpClient();
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("Nuke-Build/1.0");
 
-            string readmeTemplate = (RootDirectory / "templates" / "Source" / "README.md").ReadAllText();
-            var template = Template.Parse(readmeTemplate);
-            var readmeContents = template.Render(new
+            if (!string.IsNullOrEmpty(GitHubApiKey))
             {
-                PackageReadme = true,
-            });
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", GitHubApiKey);
+            }
 
-            string[] names = ["Normal", "SourceOnly", "NormalOss", "SourceOnlyOss", "NormalAzdo", "SourceOnlyAzdo"];
-            foreach (string name in names)
+            // Relative path below .agents/skills -> content
+            var skills = new System.Collections.Generic.Dictionary<string, string>();
+
+            Information("Downloading CSharpGuidelines skills for version {Version}", CSharpGuidelinesVersion);
+
+            await DownloadSkillFiles(client, "dennisdoomen/CSharpGuidelines", CSharpGuidelinesVersion, "Skills/", skills);
+
+            Information("Downloading skills from dennisdoomen/skills");
+
+            await DownloadSkillFiles(client, "dennisdoomen/skills", "main", "skills/", skills);
+
+            // Write into every template variant
+            foreach (string variant in TemplateVariantNames)
             {
-                (ArtifactsDirectory / "templates" / name / "PackageReadme.md").WriteAllText(readmeContents);
+                var skillsDir = ArtifactsDirectory / "templates" / variant / ".agents" / "skills";
+
+                foreach (var (relativePath, content) in skills)
+                {
+                    var file = skillsDir / relativePath;
+                    file.Parent.CreateDirectory();
+                    file.WriteAllText(content);
+                }
+
+                Information("Wrote skills to {Variant}", variant);
             }
         });
 
+    static async System.Threading.Tasks.Task DownloadSkillFiles(HttpClient client, string repository, string gitRef,
+        string skillsFolder, System.Collections.Generic.Dictionary<string, string> skills)
+    {
+        string treeJson = await client.GetStringAsync(
+            $"https://api.github.com/repos/{repository}/git/trees/{gitRef}?recursive=1");
+
+        using var treeDoc = JsonDocument.Parse(treeJson);
+        var files = treeDoc.RootElement.GetProperty("tree").EnumerateArray()
+            .Where(e => e.GetProperty("type").GetString() == "blob")
+            .Select(e => e.GetProperty("path").GetString()!)
+            .Where(path => path.StartsWith(skillsFolder, StringComparison.Ordinal))
+            .ToArray();
+
+        foreach (string path in files)
+        {
+            skills[path[skillsFolder.Length..]] =
+                await client.GetStringAsync($"https://raw.githubusercontent.com/{repository}/{gitRef}/{path}");
+
+            Information("Downloaded {File}", path);
+        }
+    }
+
     Target Compile => _ => _
         .DependsOn(CalculateNugetVersion)
-        .DependsOn(PrepareTemplateReadmes)
+        .DependsOn(DownloadSkills)
         .Executes(() =>
         {
             ReportSummary(s => s
@@ -153,9 +208,9 @@ class Build : NukeBuild
                 .SetConfiguration(Configuration)
                 .EnableNoLogo()
                 .EnableNoCache()
-                .SetAssemblyVersion(GitVersion?.AssemblySemVer ?? "1.0.0.0")
-                .SetFileVersion(GitVersion?.AssemblySemFileVer ?? "1.0.0.0")
-                .SetInformationalVersion(GitVersion?.InformationalVersion ?? SemVer));
+                .SetAssemblyVersion(GitVersion.AssemblySemVer)
+                .SetFileVersion(GitVersion.AssemblySemFileVer)
+                .SetInformationalVersion(GitVersion.InformationalVersion));
         });
 
     Target PreparePackageReadme => _ => _
@@ -208,7 +263,9 @@ class Build : NukeBuild
         .Executes(() =>
         {
             var packageFile = ArtifactsDirectory.GlobFiles("*.nupkg").OrderByDescending(x => x.ToString()).First();
-            var testDirectory = RootDirectory / "temp" / "test-installation";
+            var testDirectory = ArtifactsDirectory / "install";
+
+            testDirectory.DeleteDirectory();
 
             try
             {
@@ -231,44 +288,88 @@ class Build : NukeBuild
                 // Install the locally built package with force flag
                 DotNet($"new install {packageFile} --force", workingDirectory: testDirectory);
 
-                // Test each template variant by creating and building a test project
-                string[] templateShortNames = [
-                    "nooss-nuget-class-library-sln",
-                    "nooss-source-only-nuget-class-library-sln",
-                    "oss-nuget-class-library-sln",
-                    "oss-source-only-nuget-class-library-sln"
-                ];
+                // Test each template variant by creating and building a test project. The short names are read from
+                // the rendered template.json files, so a newly added variant cannot be forgotten here.
+                string[] templateShortNames = TemplateVariantNames
+                    .Select(name => ArtifactsDirectory / "templates" / name / ".template.config" / "template.json")
+                    .Select(templateJsonFile => JsonDocument.Parse(templateJsonFile.ReadAllText())
+                        .RootElement.GetProperty("shortName").GetString())
+                    .ToArray();
 
-                foreach (string templateName in templateShortNames)
+                // The Azure DevOps templates require an organization and project, which also exercises their
+                // symbol replacement. The OSS templates are additionally tested with the optional benchmarks flag.
+                string[] templateArguments = templateShortNames
+                    .Select(shortName => shortName.StartsWith("azdo-", StringComparison.Ordinal)
+                        ? $"{shortName} --organization TestOrganization --projectName TestProject"
+                        : shortName)
+                    .Concat([
+                        "oss-nuget-class-library-sln --benchmarks true",
+                        "oss-source-only-nuget-class-library-sln --benchmarks true"
+                    ])
+                    .ToArray();
+
+                foreach (string templateArgument in templateArguments)
                 {
-                    var projectTestDirectory = testDirectory / $"test-{templateName}";
+                    string shortName = templateArgument.Split(' ')[0];
+                    bool isAzdo = shortName.StartsWith("azdo-", StringComparison.Ordinal);
+
+                    var projectTestDirectory = testDirectory / $"solution";
+                    projectTestDirectory.DeleteDirectory();
                     projectTestDirectory.CreateDirectory();
 
-                    Information("Testing template: {Template}", templateName);
+                    Information("Testing template: {Template}", templateArgument);
 
                     // Create project from template
-                    DotNet($"new {templateName} --name TestLibrary --force", workingDirectory: projectTestDirectory);
+                    DotNet($"new {templateArgument:nq} --name TestLibrary --force", workingDirectory: projectTestDirectory);
 
                     // Build the generated project to ensure it compiles without errors
                     // Note: template uses preferNameDirectory=true, so project is created in TestLibrary subdirectory
                     var actualProjectDirectory = projectTestDirectory / "TestLibrary";
 
                     DotNet("build", workingDirectory: actualProjectDirectory);
-                    Information("Successfully built project from template: {Template}", templateName);
+                    Information("Successfully built project from template: {Template}", templateArgument);
+
+                    if (templateArgument == "oss-nuget-class-library-sln")
+                    {
+                        Pwsh("-NoProfile -File ./build.ps1 RunMutationTests", workingDirectory: actualProjectDirectory);
+                        Assert.True((actualProjectDirectory / "Artifacts" / "Mutation" / "reports" / "mutation-report.html").FileExists(),
+                            "Mutation testing did not generate an HTML report");
+                    }
 
                     // Check if the basic project structure was created correctly
-                    if ((actualProjectDirectory / $"TestLibrary.sln").FileExists() ||
+                    if ((actualProjectDirectory / $"TestLibrary.slnx").FileExists() ||
                         (actualProjectDirectory / $"TestLibrary").DirectoryExists())
                     {
-                        Information("Project structure was created successfully for template: {Template}", templateName);
+                        Information("Project structure was created successfully for template: {Template}", templateArgument);
                     }
                     else
                     {
-                        Error($"Template {templateName} failed to create proper project structure");
+                        Error($"Template {templateArgument} failed to create proper project structure");
+                    }
+
+                    if (isAzdo)
+                    {
+                        AssertAzdoReplacements(actualProjectDirectory, "TestOrganization", "TestProject");
+                    }
+                    else
+                    {
+                        AssertDependencyUpdater(actualProjectDirectory, expectDependabot: true);
                     }
                 }
 
+                // Verify that choosing Renovate replaces the Dependabot configuration
+                var renovateTestDirectory = testDirectory / "renovate";
+                renovateTestDirectory.DeleteDirectory();
+                renovateTestDirectory.CreateDirectory();
+
+                DotNet("new oss-nuget-class-library-sln --name TestLibrary --dependency-updater renovate --force",
+                    workingDirectory: renovateTestDirectory);
+
+                AssertDependencyUpdater(renovateTestDirectory / "TestLibrary", expectDependabot: false);
+
                 Information("All template installations and builds completed successfully");
+
+                TestAdoptionByExistingLibrary(testDirectory / "existing");
             }
             finally
             {
@@ -282,18 +383,51 @@ class Build : NukeBuild
                 {
                     Warning("Failed to uninstall package DotNetLibraryPackageTemplates: {Error}", e.Message);
                 }
-
-                testDirectory.DeleteDirectory();
             }
         });
 
+    /// <summary>
+    /// Runs Adopt-StarterKit.ps1 against a minimal existing library and checks that the build script and the
+    /// API verification tests work, so that the adoption guide doesn't silently go stale.
+    /// </summary>
+    void TestAdoptionByExistingLibrary(AbsolutePath repositoryDirectory)
+    {
+        const string libraryName = "Acme.Widgets";
+
+        Information("Testing adoption of the starter kit by an existing library");
+
+        repositoryDirectory.CreateOrCleanDirectory();
+
+        DotNet($"new sln --name {libraryName}", workingDirectory: repositoryDirectory);
+        DotNet($"new classlib --name {libraryName} --output {libraryName} --framework net10.0", workingDirectory: repositoryDirectory);
+        DotNet($"sln {libraryName}.slnx add {libraryName}/{libraryName}.csproj", workingDirectory: repositoryDirectory);
+
+        // We don't create a separate Git repository, so that GitVersion uses the history of this repository.
+        // In a nested repository, GitVersion would look for the pull request branch that GitHub Actions reports.
+        Pwsh($"-NoProfile -File {RootDirectory / "Adopt-StarterKit.ps1"} -Template nooss-nuget-class-library-sln -Name {libraryName}",
+            workingDirectory: repositoryDirectory);
+
+        // The first run creates the received API snapshot, which we then accept
+        try
+        {
+            Pwsh("-NoProfile -File ./build.ps1 ApiChecks", workingDirectory: repositoryDirectory, logOutput: false);
+        }
+        catch (ProcessException)
+        {
+            // Expected, because there is no approved API snapshot yet
+        }
+
+        Pwsh("-NoProfile -File ./AcceptApiChanges.ps1", workingDirectory: repositoryDirectory);
+        Pwsh("-NoProfile -File ./build.ps1 ApiChecks", workingDirectory: repositoryDirectory);
+
+        Information("Successfully adopted the starter kit in an existing library");
+    }
+
     Target TestTemplateBuild => _ => _
         .DependsOn(Pack)
-        .DependsOn(PrepareTemplateReadmes)
         .Executes(() =>
         {
-            string[] names = ["Normal", "SourceOnly", "NormalOss", "SourceOnlyOss", "NormalAzdo", "SourceOnlyAzdo"];
-            foreach (string name in names)
+            foreach (string name in TemplateVariantNames)
             {
                 var templateDirectory = ArtifactsDirectory / "templates" / name;
 
@@ -331,7 +465,28 @@ class Build : NukeBuild
     Target Default => _ => _
         .DependsOn(Push);
 
-    bool IsPullRequest => GitHubActions?.IsPullRequest ?? false;
+    static void AssertDependencyUpdater(AbsolutePath projectDirectory, bool expectDependabot)
+    {
+        bool hasDependabot = (projectDirectory / ".github" / "dependabot.yml").FileExists();
+        bool hasRenovate = (projectDirectory / ".github" / "renovate.json").FileExists();
+
+        Assert.True(hasDependabot == expectDependabot && hasRenovate != expectDependabot,
+            $"Expected only {(expectDependabot ? "dependabot.yml" : "renovate.json")} in {projectDirectory}, " +
+            $"but found dependabot.yml={hasDependabot} and renovate.json={hasRenovate}");
+    }
+
+    static void AssertAzdoReplacements(AbsolutePath projectDirectory, string organization, string project)
+    {
+        // Build/Build.cs is present in both the normal and source-only Azdo variants, unlike the main .csproj,
+        // whose "Package info" property group (which contains the RepositoryUrl) is only rendered for non-source-only.
+        var buildScriptFile = projectDirectory / "Build" / "Build.cs";
+        string content = buildScriptFile.ReadAllText();
+
+        Assert.True(content.Contains($"{organization}/{project}", StringComparison.Ordinal),
+            $"Expected {buildScriptFile} to reference organization '{organization}' and project '{project}'");
+    }
+
+    bool IsPullRequest =>GitHubActions?.IsPullRequest ?? false;
 
     bool IsTag => BranchSpec != null && BranchSpec.Contains("refs/tags", StringComparison.OrdinalIgnoreCase);
 }

@@ -1,31 +1,32 @@
 using System;
 using System.Linq;
-using Nuke.Common;
+using Fallout.Common;
 {{~ if azdo ~}}
-using Nuke.Common.CI.AzurePipelines;
+using Fallout.Common.CI.AzurePipelines;
 {{~ else ~}}
-using Nuke.Common.CI.GitHubActions;
+using Fallout.Common.CI.GitHubActions;
 {{~ end ~}}
-using Nuke.Common.IO;
-using Nuke.Common.ProjectModel;
-using Nuke.Common.Tooling;
-using Nuke.Common.Tools.Coverlet;
-using Nuke.Common.Tools.DotNet;
-using Nuke.Common.Tools.GitVersion;
-using Nuke.Common.Tools.ReportGenerator;
-using Nuke.Common.Utilities;
-using Nuke.Common.Utilities.Collections;
-using static Nuke.Common.Tools.DotNet.DotNetTasks;
-using static Nuke.Common.Tools.ReportGenerator.ReportGeneratorTasks;
+using Fallout.Common.IO;
+using Fallout.Solutions;
+using Fallout.Common.Tooling;
+using Fallout.Common.Tools.Coverlet;
+using Fallout.Common.Tools.DotNet;
+using Fallout.Common.Tools.GitVersion;
+using Fallout.Common.Tools.ReportGenerator;
+{{~ if !azdo ~}}
+using Fallout.Common.Tools.SonarScanner;
+{{~ end ~}}
+using Fallout.Common.Utilities;
+using Fallout.Common.Utilities.Collections;
+using static Fallout.Common.Tools.DotNet.DotNetTasks;
+using static Fallout.Common.Tools.ReportGenerator.ReportGeneratorTasks;
+{{~ if !azdo ~}}
+using static Fallout.Common.Tools.SonarScanner.SonarScannerTasks;
+{{~ end ~}}
 using static Serilog.Log;
 
-class Build : NukeBuild
+class Build : FalloutBuild
 {
-    /// Support plugins are available for:
-    ///   - JetBrains ReSharper        https://nuke.build/resharper
-    ///   - JetBrains Rider            https://nuke.build/rider
-    ///   - Microsoft VisualStudio     https://nuke.build/visualstudio
-    ///   - Microsoft VSCode           https://nuke.build/vscode
     public static int Main() => Execute<Build>(x => x.Default);
 
     [Parameter("Configuration to build - Default is 'Debug' (local) or 'Release' (server)")]
@@ -62,15 +63,32 @@ class Build : NukeBuild
     [Secret]
     readonly string GitHubApiKey;
 
+{{~ if !azdo ~}}
+    [Parameter("The token used to authenticate with SonarCloud. Leave empty to skip SonarCloud analysis entirely.")]
+    [Secret]
+    readonly string SonarToken;
+
+    // Defaults to the GitHub repository owner and "owner_repo", so no extra
+    // dotnet-new parameters are required to opt in to SonarCloud analysis.
+    string SonarOrganization => GitHubActions?.RepositoryOwner;
+
+    string SonarProjectKey => GitHubActions?.Repository.Replace('/', '_');
+
+    [Parameter("The URL of the SonarQube/SonarCloud server to analyze against.")]
+    readonly string SonarHostUrl = "https://sonarcloud.io";
+
+    bool UseSonarCloud => !string.IsNullOrWhiteSpace(SonarToken);
+{{~ end ~}}
+
     [Solution(GenerateProjects = true)]
     readonly Solution Solution;
 
-    [GitVersion(Framework = "net8.0", NoFetch = true, NoCache = true)]
+    [GitVersion(Framework = "net10.0", NoFetch = true, NoCache = true)]
     readonly GitVersion GitVersion;
 
     AbsolutePath ArtifactsDirectory => RootDirectory / "Artifacts";
 
-    AbsolutePath TestResultsDirectory => ArtifactsDirectory / "TestResults";
+    AbsolutePath TestResultsDirectory => RootDirectory / "TestResults";
 
     AbsolutePath CoverageResultsFile => TestResultsDirectory / "Cobertura.xml";
 
@@ -79,6 +97,10 @@ class Build : NukeBuild
 
     [NuGetPackage("JetBrains.ReSharper.GlobalTools", "inspectcode.exe")]
     Tool InspectCode;
+
+    // The .exe only runs on Windows. The package ships a shell script as the cross-platform entry point.
+    [NuGetPackage("JetBrains.ReSharper.GlobalTools", "inspectcode.sh")]
+    Tool InspectCodeUnix;
 
     string SemVer;
 
@@ -109,9 +131,30 @@ class Build : NukeBuild
                 .EnableNoCache());
         });
 
+{{~ if !azdo ~}}
+    Target SonarBegin => _ => _
+        .DependsOn(Restore)
+        .OnlyWhenDynamic(() => UseSonarCloud)
+        .Executes(() =>
+        {
+            Information("Starting SonarCloud analysis for project {ProjectKey}", SonarProjectKey);
+
+            SonarScannerBegin(s => s
+                .SetProjectKey(SonarProjectKey)
+                .SetOrganization(SonarOrganization)
+                .SetServer(SonarHostUrl)
+                .SetToken(SonarToken)
+                .SetVersion(GitVersion.SemVer)
+                .SetGenericCoveragePaths(TestResultsDirectory / "reports" / "SonarQube.xml"));
+        });
+{{~ end ~}}
+
     Target Compile => _ => _
         .DependsOn(CalculateNugetVersion)
         .DependsOn(Restore)
+{{~ if !azdo ~}}
+        .DependsOn(SonarBegin)
+{{~ end ~}}
         .Executes(() =>
         {
             ReportSummary(s => s
@@ -133,7 +176,16 @@ class Build : NukeBuild
         .DependsOn(Compile)
         .Executes(() =>
         {
-            InspectCode($"MyPackage.sln -o={ArtifactsDirectory / "CodeIssues.sarif"} --no-build");
+            var arguments = $"MyPackage.slnx -o={ArtifactsDirectory / "CodeIssues.sarif"} --no-build --dotnetcoresdk=10.0.100";
+
+            if (OperatingSystem.IsWindows())
+            {
+                InspectCode(arguments);
+            }
+            else
+            {
+                InspectCodeUnix(arguments);
+            }
         });
 
     Target RunTests => _ => _
@@ -153,7 +205,8 @@ class Build : NukeBuild
                 .SetCoverletOutputFormat(CoverletOutputFormat.cobertura)
                 .SetResultsDirectory(TestResultsDirectory)
                 .SetProjectFile(project)
-                .CombineWith(project.GetTargetFrameworks(),
+                // The .NET Framework tests can only run on Windows
+                .CombineWith(project.GetTargetFrameworks().Where(framework => OperatingSystem.IsWindows() || !framework.StartsWith("net4")),
                     (ss, framework) => ss
                         .SetFramework(framework)
                         .AddLoggers($"trx;LogFileName={framework}.trx")
@@ -174,12 +227,48 @@ class Build : NukeBuild
                 .AddLoggers($"trx;LogFileName={project!.Name}.trx"));
         });
 
+//#if (benchmarks)
+    [Parameter("The filter that selects the benchmarks to run - Default is '*' (all benchmarks)")]
+    readonly string BenchmarkFilter = "*";
+
+    AbsolutePath BenchmarkResultsDirectory => ArtifactsDirectory / "Benchmarks";
+
+    // Not part of the Default target on purpose. Benchmarks are slow and their results are meaningless on shared CI agents.
+    Target RunBenchmarks => _ => _
+        .Executes(() =>
+        {
+            DotNetRun(s => s
+                .SetProjectFile(Solution.GetProject("MyPackage.Benchmarks"))
+                // BenchmarkDotNet refuses to run on non-optimized builds
+                .SetConfiguration(Configuration.Release)
+                .SetApplicationArguments("--filter", BenchmarkFilter, "--artifacts", BenchmarkResultsDirectory));
+
+            Information("Benchmark results: {directory}", BenchmarkResultsDirectory / "results");
+        });
+
+//#endif
+    AbsolutePath MutationResultsDirectory => ArtifactsDirectory / "Mutation";
+
+    // Not part of the Default target on purpose. Mutation testing takes many times longer than running the tests.
+    // Thresholds and the target framework are configured in stryker-config.json.
+    Target RunMutationTests => _ => _
+        .Executes(() =>
+        {
+            DotNet("tool restore", workingDirectory: RootDirectory);
+            DotNet($"dotnet-stryker --output {MutationResultsDirectory}", workingDirectory: RootDirectory);
+
+            Information("Mutation report: {directory}", MutationResultsDirectory / "reports");
+        });
+
     Target ScanPackages => _ => _
         .DependsOn(Compile)
         .Executes(() =>
         {
             Environment.SetEnvironmentVariable("GITHUB_API_KEY", GitHubApiKey);
-            PackageGuard($"--config-path={RootDirectory / ".packageguard" / "config.json"} --use-caching {RootDirectory}");
+            PackageGuard($"--config-path={RootDirectory / ".packageguard" / "config.json"} --use-caching " +
+                $"--report-risk {ArtifactsDirectory / "PackageRisk.sarif"} " +
+                $"--sbom cyclonedx --sbom-output {ArtifactsDirectory / "bom.json"} " +
+                $"{RootDirectory}");
         });
 
     Target GenerateCodeCoverageReport => _ => _
@@ -201,7 +290,7 @@ class Build : NukeBuild
 {{~ else ~}}
             ReportGenerator(s => s
 				.AddReports(TestResultsDirectory / "**/coverage.cobertura.xml")
-                .AddReportTypes(ReportTypes.lcov, ReportTypes.Html)
+                .AddReportTypes(ReportTypes.lcov, ReportTypes.Html, ReportTypes.SonarQube)
                 .SetTargetDirectory(TestResultsDirectory / "reports")
                 .AddFileFilters("-*.g.cs"));
 
@@ -236,12 +325,49 @@ class Build : NukeBuild
         });
 {{~ end ~}}
 
+    Target PreparePackageReadme => _ => _
+        .Executes(() =>
+        {
+            var content = (RootDirectory / "README.md").ReadAllText();
+            var sections = content.Split(["\n## "], StringSplitOptions.RemoveEmptyEntries);
+
+            string[] headersToInclude =
+            [
+                "About",
+                "How do I use it",
+                "Quick Start",
+                "Additional notes",
+                "Versioning",
+                "Credits"
+            ];
+
+            var readmeContent = "## " + string.Join("\n## ", sections
+                .Where(section => headersToInclude.Any(header => section.StartsWith(header, StringComparison.OrdinalIgnoreCase))));
+
+            (ArtifactsDirectory / "Readme.md").WriteAllText(readmeContent);
+        });
+
+{{~ if !azdo ~}}
+    Target SonarEnd => _ => _
+        .DependsOn(RunTests, GenerateCodeCoverageReport, ApiChecks)
+        .OnlyWhenDynamic(() => UseSonarCloud)
+        .Executes(() =>
+        {
+            SonarScannerEnd(s => s
+                .SetToken(SonarToken));
+        });
+{{~ end ~}}
+
     Target Pack => _ => _
         .DependsOn(ScanPackages)
+        .DependsOn(PreparePackageReadme)
         .DependsOn(CalculateNugetVersion)
         .DependsOn(ApiChecks)
         .DependsOn(GenerateCodeCoverageReport)
         {{~ if azdo }}.DependsOn(PublishTestResults){{~ end ~}}
+{{~ if !azdo ~}}
+        .DependsOn(SonarEnd)
+{{~ end ~}}
         .Executes(() =>
         {
             ReportSummary(s => s
@@ -264,6 +390,58 @@ class Build : NukeBuild
                 .EnableNoRestore()
                 .EnableContinuousIntegrationBuild() // Necessary for deterministic builds
                 .SetVersion(SemVer));
+        });
+
+    // Restores the packed package from a local feed into a consumer project that targets the same frameworks
+    // as the package, so that a package that only works on some of them is caught before it is published.
+    Target SmokeTestPackage => _ => _
+        .DependsOn(Pack)
+        .Executes(() =>
+        {
+            var smokeTestDirectory = ArtifactsDirectory / "SmokeTest";
+            smokeTestDirectory.CreateOrCleanDirectory();
+
+            // Keep the repository's Directory.Build.* files (analyzers, warnings as errors) out of the consumer
+            (smokeTestDirectory / "Directory.Build.props").WriteAllText("<Project />");
+            (smokeTestDirectory / "Directory.Build.targets").WriteAllText("<Project />");
+
+            (smokeTestDirectory / "nuget.config").WriteAllText($"""
+                <configuration>
+                  <packageSources>
+                    <clear />
+                    <add key="local" value="{ArtifactsDirectory}" />
+                    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+                  </packageSources>
+                </configuration>
+                """);
+
+            var frameworks = string.Join(';', Solution.GetProject("MyPackage").GetTargetFrameworks());
+
+            (smokeTestDirectory / "SmokeTest.csproj").WriteAllText($"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFrameworks>{frameworks}</TargetFrameworks>
+                    <LangVersion>latest</LangVersion>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="MyPackage" Version="{SemVer}" />
+                  </ItemGroup>
+                </Project>
+                """);
+
+            (smokeTestDirectory / "Consumer.cs").WriteAllText("""
+                public static class Consumer
+                {
+                    public static object Create() => new MyPackage.MyClass();
+                }
+                """);
+
+            DotNetBuild(s => s
+                .SetProjectFile(smokeTestDirectory / "SmokeTest.csproj")
+                .SetConfiguration(Configuration)
+                .EnableNoLogo()
+                // Don't let a previously restored version of the package hide a broken one
+                .SetProcessEnvironmentVariable("NUGET_PACKAGES", smokeTestDirectory / "packages"));
         });
 
 {{~ if azdo ~}}
@@ -289,6 +467,7 @@ class Build : NukeBuild
         .DependsOn(UploadPackageAsPipelineArtifact)
 {{~ end ~}}
         .DependsOn(Pack)
+        .DependsOn(SmokeTestPackage)
         .OnlyWhenDynamic(() => IsTag)
         .ProceedAfterFailure()
         .Executes(() =>
@@ -308,6 +487,7 @@ class Build : NukeBuild
 
     Target Default => _ => _
 		.DependsOn(Pack)
+		.DependsOn(SmokeTestPackage)
 {{~ if azdo ~}}
 		.DependsOn(UploadPackageAsPipelineArtifact)
 {{~ end ~}}

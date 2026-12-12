@@ -24,16 +24,15 @@
     "ExecutableTarget": {
       "type": "string",
       "enum": [
+        "ApiChecks",
         "CalculateNugetVersion",
+        "CodeCoverage",
         "Compile",
         "Default",
         "Pack",
-        "PreparePackageReadme",
-        "PrepareTemplateReadmes",
-        "PrepareTemplates",
         "Push",
-        "TestPackageInstallation",
-        "TestTemplateBuild"
+        "Restore",
+        "RunTests"
       ]
     },
     "Verbosity": {
@@ -46,7 +45,7 @@
         "Quiet"
       ]
     },
-    "NukeBuild": {
+    "FalloutBuild": {
       "properties": {
         "Continue": {
           "type": "boolean",
@@ -115,11 +114,6 @@
             "Release"
           ]
         },
-        "GitHubApiKey": {
-          "type": "string",
-          "description": "The key to use for scanning packages on GitHub",
-          "default": "Secrets must be entered via 'nuke :secrets [profile]'"
-        },
         "NuGetApiKey": {
           "type": "string",
           "description": "The key to push to Nuget",
@@ -132,7 +126,7 @@
       }
     },
     {
-      "$ref": "#/definitions/NukeBuild"
+      "$ref": "#/definitions/FalloutBuild"
     }
   ]
 }
